@@ -4,265 +4,294 @@
  *
  * Copyright (c) 2025 SPACEMIT, Co. Ltd.
  */
-#include <linux/module.h>
-#include <linux/init.h>
-#include <linux/fs.h>
-#include <linux/sched.h>
-#include <linux/device.h>
-#include <linux/string.h>
-#include <linux/errno.h>
-#include <linux/types.h>
-#include <linux/slab.h>
-#include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
+#include <linux/fs.h>
+#include <linux/interrupt.h>
+#include <linux/kref.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/msi.h>
+#include <linux/mutex.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
-#include <asm/uaccess.h>
-#include <linux/mutex.h>
-#include <linux/pid.h>
+#include <linux/sched/mm.h>
+#include <linux/slab.h>
+#include <linux/spacemit-tcm.h>
+#include <uapi/linux/spacemit-aidma.h>
+#include <linux/workqueue.h>
 #include "ai_dma.h"
 
 #define DEVICE_NAME	"ai_dma"
 #define REQLIST_NAME	"aidma_list"
 #define DMAMSI_NAME	"dma_msi"
-#define IOC_MAGIC	"c"
-#define MAP_SIZE	4096
 #define GET_MSI_HWIRQ	0
+#define LIST_BYTES	(AIDMA_MAX_REQ * sizeof(struct aidma_req))
 
-spinlock_t aidma_lock;
-static struct list_head dma_req_list;
-unsigned long msi_addr;
-unsigned int msi_hwirq;
+struct aidma_buffer {
+	struct kref ref;
+	struct device *dev;
+	size_t size;
+	void *cpu;
+	dma_addr_t addr;
+};
 
-typedef struct {
-	size_t			size;
-	unsigned long		user_addr;
-	void			*kern_addr;
-	dma_addr_t		dma_addr;
-	struct list_head	list;
-} dma_map_info_t;
-
-typedef struct {
-	dma_addr_t		addr;
-	size_t			size;
-} va2pa_t;
-
-static int va2pa(void *va, size_t size, va2pa_t **va2pa, pid_t pid)
-{
-	pmd_t *pmd;
-	pte_t *pte;
-	struct task_struct *task;
+struct aidma_list {
+	struct kref ref;
+	struct list_head node;
 	struct mm_struct *mm;
-	unsigned long pg_offset;
-	unsigned long pg_address;
-	int flag = 0;
-	va2pa_t *p;
+	struct device *dev;
+	struct aidma_req *slots;
+	dma_addr_t addr;
+	unsigned long busy;
+	unsigned int cursor;
+	unsigned int mappings;
+};
 
-	unsigned long vaddr = (unsigned long)va;
+struct aidma_engine {
+	struct ai_dmac *dma;
+	struct aidma_list *owner;
+	struct aidma_buffer *src;
+	struct aidma_buffer *dst;
+	unsigned int slot;
+	unsigned long started;
+	bool warned;
+};
 
-	task = get_pid_task(find_get_pid(pid), PIDTYPE_PID);
-	if (!task) {
-		return -ESRCH;
+static DEFINE_MUTEX(aidma_lock);
+static LIST_HEAD(dma_req_list);
+static struct aidma_engine engines[AXI_DMAC_NUM];
+static unsigned long msi_addr;
+static unsigned int msi_hwirq;
+
+/* K3's eight coherent controllers share a direct DMA address space. */
+int aidma_register(struct ai_dmac *dma)
+{
+	unsigned int i;
+
+	guard(mutex)(&aidma_lock);
+	for (i = 0; i < ARRAY_SIZE(engines); i++) {
+		if (!engines[i].dma) {
+			dma->id = i;
+			engines[i].dma = dma;
+			return 0;
+		}
 	}
-	mm = get_task_mm(task);
-	if (!mm) {
-		return -EINVAL;
-	}
-
-	p = kmalloc(sizeof(va2pa_t), GFP_ATOMIC);
-	if (!p)
-		printk("failed to alloc for pages\n");
-	*va2pa = p;
-
-	memset(p, 0x00, sizeof(va2pa_t));
-	pmd = pmd_off(mm, vaddr);
-	if (pmd_none(*pmd)) {
-		printk("not in the pmd!\n");
-		flag = -1;
-	}
-
-	pte = pte_offset_map(pmd, vaddr);
-	if (pte_none(*pte)) {
-		printk("not in the pte!\n");
-		flag = -1;
-	}
-
-	pg_offset = offset_in_page(vaddr);
-	pg_address = pte_pfn(__pte(pte_val(*pte))) << PAGE_SHIFT;
-	p->addr = pg_address | pg_offset;
-	p->size = size;
-	pte_unmap(pte);
-
-	return flag;
+	return -ENOSPC;
 }
 
-static int dma_malloc(struct ai_dmac *dma, dma_map_info_t *dma_info, struct vm_area_struct *vma)
+static struct device *aidma_device(void)
 {
-	dma_info->kern_addr = kmalloc(dma_info->size, GFP_KERNEL);
-	if (!dma_info->kern_addr) {
-		dev_err(dma->dev,"kmalloc failed\n");
-		return -ENOMEM;
-	}
-
-	dma_info->dma_addr = dma_map_single(dma->dev, dma_info->kern_addr, dma_info->size, DMA_BIDIRECTIONAL);
-	if (dma_mapping_error(dma->dev, dma_info->dma_addr)) {
-		dev_err(dma->dev,"mapping buffer failed\n");
-		return -1;
-	}
-
-	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
-	if (remap_pfn_range(vma, vma->vm_start, (virt_to_phys(dma_info->kern_addr) >> PAGE_SHIFT),
-			    vma->vm_end - vma->vm_start, vma->vm_page_prot)) {
-		dma_unmap_single(dma->dev, dma_info->dma_addr, dma_info->size, DMA_BIDIRECTIONAL);
-		kfree(dma_info->kern_addr);
-		return -EAGAIN;
-	}
-
-	return 0;
+	guard(mutex)(&aidma_lock);
+	return engines[0].dma ? engines[0].dma->dev : NULL;
 }
 
-static void dma_free(struct ai_dmac *dma, dma_map_info_t *dma_info)
+static void aidma_free_buffer(struct kref *ref)
 {
-	dma_unmap_single(dma->dev, dma_info->dma_addr, dma_info->size, DMA_BIDIRECTIONAL);
-	kfree(dma_info->kern_addr);
+	struct aidma_buffer *b = container_of(ref, struct aidma_buffer, ref);
+
+	dma_free_coherent(b->dev, b->size, b->cpu, b->addr);
+	kfree(b);
 }
 
-static int dma_open(struct inode *inode, struct file *filp)
+static void aidma_put_buffer(struct aidma_buffer *b)
 {
-	return 0;
+	if (b)
+		kref_put(&b->ref, aidma_free_buffer);
 }
 
-static int dma_release(struct inode *inode, struct file *filp)
+static void dma_vma_open(struct vm_area_struct *vma)
 {
-	return 0;
+	struct aidma_buffer *b = vma->vm_private_data;
+
+	kref_get(&b->ref);
 }
 
 static void dma_vma_close(struct vm_area_struct *vma)
 {
-	dma_map_info_t *dma_info;
-	struct ai_dmac *dma = aidma_info[0].dma;;
-
-	dma_info = vma->vm_private_data;
-	dma_free(dma, dma_info);
+	aidma_put_buffer(vma->vm_private_data);
 }
 
 static const struct vm_operations_struct dma_vm_ops = {
+	.open = dma_vma_open,
 	.close = dma_vma_close,
 };
 
 static int dma_mmap(struct file *file, struct vm_area_struct *vma)
 {
+	struct device *dev = aidma_device();
+	struct aidma_buffer *b;
+	size_t size = vma->vm_end - vma->vm_start;
 	int ret;
-	dma_map_info_t *dma_info;
-	struct ai_dmac *dma;
 
-	if (aidma_info[0].dma == NULL)
-		return -1;
-	else
-		dma = aidma_info[0].dma;
+	if (!dev)
+		return -ENODEV;
+	if (!(vma->vm_flags & VM_SHARED) || vma->vm_pgoff || size > SZ_4M)
+		return -EINVAL;
 
-	dma_info = kmalloc(sizeof(*dma_info), GFP_KERNEL);
-	if (dma_info == NULL) {
-		printk("Unable to allocate VMA data structure.\n");
+	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->cpu = dma_alloc_coherent(dev, size, &b->addr, GFP_KERNEL);
+	if (!b->cpu) {
+		kfree(b);
 		return -ENOMEM;
 	}
-	dma_info->size = vma->vm_end - vma->vm_start;
-	dma_info->user_addr = vma->vm_start;
-	ret = dma_malloc(dma, dma_info, vma);
-	if (ret < 0)
-		return -1;
+	b->size = size;
+	b->dev = dev;
+	kref_init(&b->ref);
+	ret = dma_mmap_coherent(dev, vma, b->cpu, b->addr, size);
+	if (ret) {
+		aidma_put_buffer(b);
+		return ret;
+	}
 
 	vma->vm_ops = &dma_vm_ops;
-	vma->vm_private_data = dma_info;
-	vm_flags_set(vma, VM_DONTCOPY);
-
+	vma->vm_private_data = b;
+	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
 	return 0;
+}
+
+static void aidma_free_list(struct kref *ref)
+{
+	struct aidma_list *list = container_of(ref, struct aidma_list, ref);
+
+	dma_free_coherent(list->dev, LIST_BYTES, list->slots, list->addr);
+	mmdrop(list->mm);
+	kfree(list);
 }
 
 static int dma_list_open(struct inode *inode, struct file *filp)
 {
-	struct ai_dmac *dma;
-	struct req_addr_info *info;
-	struct req_node *node;
-	unsigned long flags;
+	struct device *dev = aidma_device();
+	struct aidma_list *list;
 
-	if (aidma_info[0].dma == NULL)
-		return -1;
-	else
-		dma = aidma_info[0].dma;
-
-	info = kmalloc(sizeof(struct req_addr_info), GFP_KERNEL);
-	if (!info)
+	if (!dev || !current->mm)
+		return -ENODEV;
+	list = kzalloc(sizeof(*list), GFP_KERNEL);
+	if (!list)
 		return -ENOMEM;
-
-	node = kmalloc(sizeof(struct req_node), GFP_KERNEL);
-	if (!node) {
-		kfree(info);
+	list->slots = dma_alloc_coherent(dev, LIST_BYTES, &list->addr, GFP_KERNEL);
+	if (!list->slots) {
+		kfree(list);
 		return -ENOMEM;
 	}
+	list->dev = dev;
+	list->mm = current->mm;
+	mmgrab(list->mm);
+	kref_init(&list->ref);
+	filp->private_data = list;
 
-	info->req_list = dma_alloc_coherent(dma->dev, AIDMA_MAX_REQ * sizeof(struct aidma_req),
-					    &info->req_addr, GFP_KERNEL);
-	if (!info->req_list) {
-		kfree(node);
-		kfree(info);
-		return -ENOMEM;
-	}
-
-	node->info = info;
-	INIT_LIST_HEAD(&node->list);
-
-	spin_lock_irqsave(&aidma_lock, flags);
-	list_add_tail(&node->list, &dma_req_list);
-	spin_unlock_irqrestore(&aidma_lock, flags);
-
-	filp->private_data = info;
-
+	INIT_LIST_HEAD(&list->node);
 	return 0;
 }
 
+/* A file descriptor can outlive every userspace mapping of its list.
+ * Stop dispatching as soon as the last VMA goes away. An active engine
+ * still owns its slot and buffers until EOT.
+ */
+static void dma_list_vma_open(struct vm_area_struct *vma)
+{
+	struct aidma_list *list = vma->vm_private_data;
+
+	guard(mutex)(&aidma_lock);
+	if (!list->mappings++)
+		list_add_tail(&list->node, &dma_req_list);
+}
+
+static void dma_list_vma_close(struct vm_area_struct *vma)
+{
+	struct aidma_list *list = vma->vm_private_data;
+	unsigned int i;
+
+	guard(mutex)(&aidma_lock);
+	if (--list->mappings)
+		return;
+	list_del_init(&list->node);
+	for (i = 0; i < AIDMA_MAX_REQ; i++)
+		if (!(list->busy & BIT(i)))
+			WRITE_ONCE(list->slots[i].status, DMA_REQ_FREE);
+}
+
+static const struct vm_operations_struct dma_list_vm_ops = {
+	.open = dma_list_vma_open,
+	.close = dma_list_vma_close,
+};
+
 static int dma_list_mmap(struct file *file, struct vm_area_struct *vma)
 {
-	struct ai_dmac *dma;
-	struct req_addr_info *info = file->private_data;
+	struct aidma_list *list = file->private_data;
+	int ret;
 
-	if (aidma_info[0].dma == NULL)
-		return -1;
-	else
-		dma = aidma_info[0].dma;
-
-	dma_mmap_coherent(dma->dev, vma, info->req_list, info->req_addr, AIDMA_MAX_REQ * sizeof(struct aidma_req));
+	if (current->mm != list->mm || !(vma->vm_flags & VM_SHARED) ||
+	    vma->vm_pgoff || vma_pages(vma) != 1)
+		return -EINVAL;
+	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
+	ret = dma_mmap_coherent(list->dev, vma, list->slots, list->addr, LIST_BYTES);
+	if (ret)
+		return ret;
+	vma->vm_private_data = list;
+	vma->vm_ops = &dma_list_vm_ops;
+	dma_list_vma_open(vma);
 	return 0;
 }
 
 static int dma_list_release(struct inode *inode, struct file *filp)
 {
-	struct req_addr_info *info = filp->private_data;
-	struct req_node *node, *tmp;
-	unsigned long flags;
+	struct aidma_list *list = filp->private_data;
 
-	spin_lock_irqsave(&aidma_lock, flags);
-	list_for_each_entry_safe(node, tmp, &dma_req_list, list) {
-		if (node->info->req_addr == info->req_addr) {
-			list_del(&node->list);
-			kfree(node);
-			break;
+	kref_put(&list->ref, aidma_free_list);
+	return 0;
+}
+
+/*
+ * Optional submission path without a userspace interrupt mapping.
+ * Publish the full batch under the dispatch lock, so another client's
+ * completion cannot observe partially prepared slots.
+ */
+static long dma_list_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct aidma_list *list = file->private_data;
+	unsigned long mask;
+	unsigned int i;
+	u32 bits;
+
+	if (cmd != SPACEMIT_AIDMA_SUBMIT && cmd != SPACEMIT_AIDMA_CANCEL)
+		return -ENOTTY;
+	if (current->mm != list->mm)
+		return -EXDEV;
+	if (get_user(bits, (u32 __user *)arg))
+		return -EFAULT;
+	if (!bits)
+		return 0;
+
+	mask = bits;
+	guard(mutex)(&aidma_lock);
+	if (!list->mappings)
+		return -ENXIO;
+	if (mask & list->busy)
+		return -EBUSY;
+
+	if (cmd == SPACEMIT_AIDMA_CANCEL) {
+		for_each_set_bit(i, &mask, AIDMA_MAX_REQ) {
+			if (READ_ONCE(list->slots[i].status) == DMA_REQ_SUBMIT)
+				/* Publish terminal status as for validation failure. */
+				smp_store_release(&list->slots[i].status, DMA_REQ_ERROR);
 		}
+		return 0;
 	}
-	spin_unlock_irqrestore(&aidma_lock, flags);
 
-	dma_free_coherent(aidma_info[0].dma->dev, AIDMA_MAX_REQ * sizeof(struct aidma_req),
-				info->req_list, info->req_addr);
-	kfree(info);
+	for_each_set_bit(i, &mask, AIDMA_MAX_REQ)
+		if (READ_ONCE(list->slots[i].status) != DMA_REQ_FREE)
+			return -EBUSY;
+	for_each_set_bit(i, &mask, AIDMA_MAX_REQ)
+		/* Pair with dispatch's acquire load of SUBMIT. */
+		smp_store_release(&list->slots[i].status, DMA_REQ_SUBMIT);
+	aidma_kick();
 	return 0;
 }
 
 static const struct file_operations ai_dma_fops = {
 	.owner		= THIS_MODULE,
-	.open		= dma_open,
-	.release	= dma_release,
 	.mmap		= dma_mmap,
 };
 
@@ -271,157 +300,253 @@ static const struct file_operations req_fops = {
 	.open		= dma_list_open,
 	.release	= dma_list_release,
 	.mmap		= dma_list_mmap,
+	.unlocked_ioctl	= dma_list_ioctl,
 };
 
-void start_transfer() {
-	struct aidma_req *req;
-	struct dma_transfer_param *param;
-	struct ai_pack_param *params;
-	struct ai_dmac *dma;
-	struct req_node *node;
-	int i, j, ret;
-	size_t size = 0;
-	dma_addr_t src_addr, dst_addr;
-	va2pa_t *s_pa_l, *d_pa_l;
-	unsigned long flags;
+/* Caller holds mmap_lock. Only driver allocations and fixed TCM qualify. */
+static int aidma_resolve(struct mm_struct *mm, unsigned long addr, size_t len,
+			 vm_flags_t access, struct aidma_buffer **hold, dma_addr_t *out)
+{
+	struct vm_area_struct *vma = vma_lookup(mm, addr);
+	struct aidma_buffer *b;
+	unsigned long offset;
+	phys_addr_t phys;
 
-	spin_lock_irqsave(&aidma_lock, flags);
-	list_for_each_entry(node, &dma_req_list, list) {
-		req = node->info->req_list;
+	if (!vma || !(vma->vm_flags & access) || !(vma->vm_flags & VM_SHARED) ||
+	    len > vma->vm_end - addr)
+		return -EINVAL;
+
+	if (vma->vm_ops != &dma_vm_ops) {
+		if (spacemit_tcm_range(vma, addr, len, &phys) ||
+		    phys > DMA_BIT_MASK(38) || len - 1 > DMA_BIT_MASK(38) - phys)
+			return -EINVAL;
+		*out = phys;
+		return 0;
+	}
+
+	b = vma->vm_private_data;
+	if (vma->vm_pgoff >= b->size >> PAGE_SHIFT)
+		return -EINVAL;
+	offset = (vma->vm_pgoff << PAGE_SHIFT) + (addr - vma->vm_start);
+	if (offset >= b->size || len > b->size - offset)
+		return -EINVAL;
+
+	kref_get(&b->ref);
+	*hold = b;
+	*out = b->addr + offset;
+	return 0;
+}
+
+/* Bound both endpoints by the padded matrix, including partial tiles. */
+static size_t aidma_extent(const struct dma_transfer_param *p)
+{
+	const struct aipack_param *a = &p->ai_param;
+	size_t m, k, elements;
+
+	if (!p->is_sgdg)
+		return p->size >= 512 && p->size <= SZ_4M ? p->size : 0;
+
+	if (p->is_sgdg != 1 || a->pack > 1 || a->transpose > 1 ||
+	    (unsigned int)a->ele_size > ELEMENT_SIZE_BIT16 ||
+	    !a->m_size || !a->k_size || !a->mr_size || !a->kr_size ||
+	    a->m_size > SZ_8M || a->k_size > SZ_8M ||
+	    a->mr_size > SZ_8M || a->kr_size > SZ_8M)
+		return 0;
+
+	m = roundup(a->m_size, a->mr_size);
+	k = roundup(a->k_size, a->kr_size);
+	if (check_mul_overflow(m, k, &elements) || elements > SZ_8M)
+		return 0;
+	return DIV_ROUND_UP(elements << a->ele_size, 2);
+}
+
+static int aidma_submit(struct aidma_engine *e, struct aidma_list *list,
+			unsigned int slot)
+{
+	struct aidma_req *req = &list->slots[slot];
+	struct dma_transfer_param p;
+	dma_addr_t src, dst;
+	size_t len;
+	int ret;
+
+	/* Never re-read fields from the user-writable slot after validation. */
+	memcpy(&p, &req->params, sizeof(p));
+	barrier_data(&p);
+	len = aidma_extent(&p);
+	if (!len || len > SZ_4M)
+		return -EINVAL;
+
+	ret = aidma_resolve(list->mm, (unsigned long)p.src, len, VM_READ, &e->src, &src);
+	if (ret)
+		return ret;
+	ret = aidma_resolve(list->mm, (unsigned long)p.dst, len, VM_WRITE, &e->dst, &dst);
+	if (ret)
+		goto put;
+	if (src < dst + len && dst < src + len) {
+		ret = -EINVAL;
+		goto put;
+	}
+
+	WRITE_ONCE(req->status, DMA_REQ_PROCESS);
+	ret = ai_dmac_start(e->dma, &p, dst, src);
+	if (!ret) {
+		kref_get(&list->ref);
+		list->busy |= BIT(slot);
+		e->owner = list;
+		e->slot = slot;
+		e->started = jiffies;
+		e->warned = false;
+		return 0;
+	}
+put:
+	aidma_put_buffer(e->src);
+	aidma_put_buffer(e->dst);
+	e->src = NULL;
+	e->dst = NULL;
+	return ret;
+}
+
+static void aidma_complete(struct aidma_engine *e)
+{
+	struct aidma_list *list = e->owner;
+
+	dma_rmb();
+	list->busy &= ~BIT(e->slot);
+	/* Publish DMA writes before userspace observes completion. */
+	smp_store_release(&list->slots[e->slot].status, DMA_REQ_DONE);
+	aidma_put_buffer(e->src);
+	aidma_put_buffer(e->dst);
+	e->src = NULL;
+	e->dst = NULL;
+	e->owner = NULL;
+	kref_put(&list->ref, aidma_free_list);
+}
+
+static struct aidma_engine *aidma_idle(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(engines); i++)
+		if (engines[i].dma && !engines[i].owner)
+			return &engines[i];
+	return NULL;
+}
+
+static void aidma_dispatch(struct work_struct *work);
+static DECLARE_WORK(aidma_work, aidma_dispatch);
+
+void aidma_kick(void)
+{
+	queue_work(system_highpri_wq, &aidma_work);
+}
+
+static void aidma_retry(struct work_struct *work)
+{
+	aidma_kick();
+}
+
+static DECLARE_DELAYED_WORK(retry, aidma_retry);
+static DECLARE_DELAYED_WORK(watchdog, aidma_retry);
+
+static void aidma_dispatch(struct work_struct *work)
+{
+	struct aidma_list *list;
+	struct aidma_engine *e;
+	unsigned int i, slot, first;
+
+	guard(mutex)(&aidma_lock);
+	for (i = 0; i < ARRAY_SIZE(engines); i++) {
+		e = &engines[i];
+		if (!e->owner)
+			continue;
+		if (ai_dmac_collect(e->dma, time_after(jiffies, e->started + HZ / 10))) {
+			aidma_complete(e);
+		} else if (!e->warned && time_after(jiffies, e->started + 2 * HZ)) {
+			/* No proven stop/reset protocol. Never recycle live storage. */
+			dev_err(e->dma->dev, "no EOT after 2 seconds, retaining buffers\n");
+			e->warned = true;
+		}
+	}
+
+	list_for_each_entry(list, &dma_req_list, node) {
+		first = list->cursor;
 		for (i = 0; i < AIDMA_MAX_REQ; i++) {
-			if (req[i].status == DMA_REQ_SUBMIT) {
-				for (j = 0; j < AXI_DMAC_NUM; j++) {
-					if (aidma_info[j].work != true) {
-						aidma_info[j].work = true;
-						aidma_info[j].work_id = i;
-						aidma_info[j].req = req;
-						dma = aidma_info[j].dma;
-						req[i].status = DMA_REQ_PROCESS;
-						break;
-					}
-				}
-				if (dma == NULL) {
-					spin_unlock_irqrestore(&aidma_lock, flags);
-					return;
-				}
-				param = &req[i].params;
-				if (param->is_sgdg == true) {
-					size = param->ai_param.m_size * param->ai_param.k_size;
-				} else {
-					size = param->size;
-				}
+			slot = (first + i) % AIDMA_MAX_REQ;
+			if (list->busy & BIT(slot))
+				continue;
+			/* Userspace publishes the parameters before SUBMIT. */
+			if (smp_load_acquire(&list->slots[slot].status) != DMA_REQ_SUBMIT)
+				continue;
+			e = aidma_idle();
+			if (!e)
+				goto out;
 
-				ret = va2pa(param->src, size, &s_pa_l, param->pid);
-				if (ret != 0) {
-					pr_info("src va2pa error, addr:%llx, ret = %d\n",(unsigned long long)param->src,ret);
-					if (s_pa_l)
-						kfree(s_pa_l);
-					spin_unlock_irqrestore(&aidma_lock, flags);
-					return;
-				}
-
-				ret = va2pa(param->dst, size, &d_pa_l, param->pid);
-				if (ret != 0) {
-					pr_info("dst va2pa error, addr:%llx, ret = %d\n", (unsigned long long)param->dst,ret);
-					if (d_pa_l)
-						kfree(d_pa_l);
-					kfree(s_pa_l);
-					spin_unlock_irqrestore(&aidma_lock, flags);
-					return;
-				}
-				src_addr = s_pa_l->addr;
-				dst_addr = d_pa_l->addr;
-				pr_debug("src_addr:%llx dst_addr:%llx\n",src_addr,dst_addr);
-
-				if (param->is_sgdg == true) {
-					params = kmalloc(sizeof(struct ai_pack_param), GFP_ATOMIC);
-					if (!params) {
-						kfree(s_pa_l);
-						kfree(d_pa_l);
-						spin_unlock_irqrestore(&aidma_lock, flags);
-						return;
-					}
-					params->sgdg = true;
-					params->pack = param->ai_param.pack;
-					params->pad_value = param->ai_param.pad_value;
-					params->transpose = param->ai_param.transpose;
-					params->ele_size = param->ai_param.ele_size;
-					params->m_size = param->ai_param.m_size;
-					params->k_size = param->ai_param.k_size;
-					params->mr_size = param->ai_param.mr_size;
-					params->kr_size = param->ai_param.kr_size;
-					ai_dmac_pack_start(dma, params, dst_addr, src_addr);
-				} else {
-					ai_dmac_memcpy_by_2d(dma, dst_addr, src_addr, param->size);
-				}
+			/* mmgrab retains identity, not a dead process's mappings.
+			 * mmap() can take aidma_lock, so never block on mmap_lock.
+			 */
+			if (!mmget_not_zero(list->mm))
+				break;
+			if (!mmap_read_trylock(list->mm)) {
+				mmput_async(list->mm);
+				schedule_delayed_work(&retry, 1);
+				break;
+			}
+			if (aidma_submit(e, list, slot)) {
+				/* As for DONE, the slot may now be reused. */
+				smp_store_release(&list->slots[slot].status, DMA_REQ_ERROR);
+			}
+			mmap_read_unlock(list->mm);
+			mmput_async(list->mm);
+			list->cursor = (slot + 1) % AIDMA_MAX_REQ;
+			if (!aidma_idle()) {
+				list_move_tail(&list->node, &dma_req_list);
+				goto out;
 			}
 		}
 	}
-	spin_unlock_irqrestore(&aidma_lock, flags);
-	return;
+out:
+	for (i = 0; i < ARRAY_SIZE(engines); i++)
+		if (engines[i].owner) {
+			schedule_delayed_work(&watchdog, HZ / 4);
+			break;
+		}
 }
 
 static void dma_msi_write(struct msi_desc *desc, struct msi_msg *msg)
 {
-	unsigned int msi_addr_lo = msg->address_lo;
-	unsigned int msi_addr_hi = msg->address_hi;
-	msi_addr = ((unsigned long)msi_addr_hi << 32) + msi_addr_lo;
-	msi_hwirq = msg->data;
-}
-
-static int dma_msi_open(struct inode *inode, struct file *filp)
-{
-	return 0;
-}
-
-static int dma_msi_release(struct inode *inode, struct file *filp)
-{
-	return 0;
+	WRITE_ONCE(msi_addr, ((u64)msg->address_hi << 32) | msg->address_lo);
+	WRITE_ONCE(msi_hwirq, msg->data);
 }
 
 static int dma_msi_mmap(struct file *file, struct vm_area_struct *vma)
 {
-	unsigned long offset = vma->vm_pgoff << PAGE_SHIFT;
-	unsigned long pfn = msi_addr >> PAGE_SHIFT;
-	unsigned long vsize = vma->vm_end - vma->vm_start;
-	unsigned long psize = MAP_SIZE - offset;
-	int ret;
+	unsigned long addr = READ_ONCE(msi_addr);
 
-	if (vsize > psize)
+	if (!addr || !PAGE_ALIGNED(addr) || vma->vm_pgoff || vma_pages(vma) != 1 ||
+	    !(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
 
-	ret = remap_pfn_range(vma, vma->vm_start, pfn, vsize, vma->vm_page_prot);
-	if (ret)
-		return -EAGAIN;
-
-	pr_debug("Successfully mapped physical 0x%lx to user virtual 0x%lx\n",
-			msi_addr, vma->vm_start);
-	return 0;
+	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
+	return io_remap_pfn_range(vma, vma->vm_start, addr >> PAGE_SHIFT,
+				  PAGE_SIZE, pgprot_noncached(vma->vm_page_prot));
 }
 
 static long dma_msi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	switch (cmd) {
-	case GET_MSI_HWIRQ:
-		if (copy_to_user((unsigned int __user *)arg, &msi_hwirq, sizeof(msi_hwirq)))
-			return -EFAULT;
-		return 0;
-	default:
+	if (cmd != GET_MSI_HWIRQ)
 		return -ENOTTY;
-	};
+	return put_user(READ_ONCE(msi_hwirq), (unsigned int __user *)arg);
 }
 
 static const struct file_operations dma_msi_fops = {
 	.owner		= THIS_MODULE,
-	.open		= dma_msi_open,
-	.release	= dma_msi_release,
 	.mmap		= dma_msi_mmap,
 	.unlocked_ioctl	= dma_msi_ioctl,
 };
 
 static irqreturn_t ai_dma_start_transfer(int irq, void *devid)
 {
-	start_transfer();
+	aidma_kick();
 	return IRQ_HANDLED;
 }
 
@@ -432,11 +557,16 @@ static char *ai_dma_devnode(const struct device *dev, umode_t *mode)
 	return NULL;
 }
 
-static int ai_dmadev_probe(struct platform_device *pdev) {
+static int ai_dmadev_probe(struct platform_device *pdev)
+{
 	struct device *dev;
-	static unsigned char dma_major, dma_req, msi_major;
-	static struct class *dma_class, *req_class, *msi_class;
+	int dma_major, dma_req, msi_major;
+	struct class *dma_class, *req_class, *msi_class;
 	int msi_irq, ret = 0;
+
+	static_assert(sizeof(struct aidma_req) == 128);
+	static_assert(offsetof(struct aidma_req, status) == 80);
+	static_assert(LIST_BYTES <= PAGE_SIZE);
 
 	dev = &pdev->dev;
 	if (!dev_get_msi_domain(dev)) {
@@ -448,7 +578,12 @@ static int ai_dmadev_probe(struct platform_device *pdev) {
 		return dev_err_probe(&pdev->dev, ret, "Failed to allocate 1 MSI\n");
 	}
 	msi_irq = msi_get_virq(&pdev->dev, 0);
-	ret = request_irq(msi_irq, ai_dma_start_transfer, IRQF_SHARED, dev_name(&pdev->dev), &pdev->dev);
+	if (!msi_irq) {
+		ret = -ENODEV;
+		goto err_free_msi;
+	}
+	ret = request_irq(msi_irq, ai_dma_start_transfer,
+			  IRQF_SHARED | IRQF_NOBALANCING, dev_name(dev), dev);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to request msi irq\n");
 		goto err_free_msi;
@@ -474,7 +609,7 @@ static int ai_dmadev_probe(struct platform_device *pdev) {
 		goto err_destroy_msi_class;
 	}
 
-	dma_major = register_chrdev(0 , DEVICE_NAME, &ai_dma_fops);
+	dma_major = register_chrdev(0, DEVICE_NAME, &ai_dma_fops);
 	if (dma_major < 0) {
 		ret = dma_major;
 		goto err_destroy_msi_device;
@@ -514,9 +649,6 @@ static int ai_dmadev_probe(struct platform_device *pdev) {
 		goto err_destroy_req_class;
 	}
 
-	INIT_LIST_HEAD(&dma_req_list);
-	spin_lock_init(&aidma_lock);
-
 	return 0;
 
 err_destroy_req_class:
@@ -538,14 +670,9 @@ err_unregister_msi_chrdev:
 err_free_irq:
 	free_irq(msi_irq, &pdev->dev);
 err_free_msi:
-	platform_device_msi_free_irqs_all(dev);
+	platform_device_msi_free_irqs_all(&pdev->dev);
 
 	return ret;
-}
-
-static void ai_dmadev_remove(struct platform_device *pdev)
-{
-	platform_device_msi_free_irqs_all(&pdev->dev);
 }
 
 static const struct of_device_id ai_dmadev_of_match[] = {
@@ -557,9 +684,9 @@ MODULE_DEVICE_TABLE(of, ai_dmadev_of_match);
 static struct platform_driver ai_dma_driver = {
 	.driver		= {
 		.name	= "ai_dma_dev",
+		.suppress_bind_attrs = true,
 		.of_match_table = ai_dmadev_of_match,
 	},
 	.probe		= ai_dmadev_probe,
-	.remove		= ai_dmadev_remove,
 };
 module_platform_driver(ai_dma_driver);

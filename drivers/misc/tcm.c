@@ -10,6 +10,7 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/spacemit-tcm.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -536,6 +537,43 @@ static const struct file_operations tcm_fops = {
 	.unlocked_ioctl = tcm_ioctl,
 };
 
+/*
+ * Caller holds the mmap read lock. K3 TCM is fixed on-chip memory, with
+ * a physical gap between the two banks. A linear DMA may cross block
+ * boundaries only if the underlying physical addresses are contiguous.
+ */
+int spacemit_tcm_range(struct vm_area_struct *vma, unsigned long addr,
+		       size_t len, phys_addr_t *phys)
+{
+	struct tcm_direct_dev *tcm;
+	unsigned long offset, block;
+
+	if (!vma->vm_file || vma->vm_file->f_op != &tcm_fops ||
+	    !(vma->vm_flags & VM_PFNMAP) || addr < vma->vm_start ||
+	    addr >= vma->vm_end || !len || len > vma->vm_end - addr)
+		return -EINVAL;
+
+	tcm = vma->vm_file->private_data;
+	if (vma->vm_pgoff >= tcm->size >> PAGE_SHIFT)
+		return -EINVAL;
+	offset = (vma->vm_pgoff << PAGE_SHIFT) + (addr - vma->vm_start);
+	block = offset / tcm->block_size;
+	offset %= tcm->block_size;
+	if (block >= tcm->block_num)
+		return -EINVAL;
+
+	*phys = tcm->blocks[block].phys + offset;
+	while (len > tcm->block_size - offset) {
+		len -= tcm->block_size - offset;
+		offset = 0;
+		block++;
+		if (block >= tcm->block_num ||
+		    tcm->blocks[block].phys != tcm->blocks[block - 1].phys + tcm->block_size)
+			return -EINVAL;
+	}
+	return 0;
+}
+
 static const struct of_device_id tcm_dt_ids[] = {
 	{ .compatible = "spacemit,k1-pro-tcm" },
 	{ .compatible = "spacemit,k1-x-tcm" },
@@ -596,6 +634,8 @@ static void tcm_remove(struct platform_device *pdev)
 static struct platform_driver tcm_driver = {
 	.driver = {
 		.name = TCM_NAME,
+		/* Open files reference the platform-owned block table. */
+		.suppress_bind_attrs = true,
 		.of_match_table = tcm_dt_ids,
 		.acpi_match_table = ACPI_PTR(tcm_acpi_ids),
 	},

@@ -6,6 +6,11 @@
  */
 
 struct ai_dmac {
+	struct ai_dmac_hw_desc *desc;
+	dma_addr_t desc_addr;
+	spinlock_t irq_lock;
+	bool active;
+	bool complete;
 	struct device *dev;
 	void __iomem *base;
 	int irq;
@@ -32,29 +37,7 @@ enum dma_req_status {
 	DMA_REQ_SUBMIT = 1,
 	DMA_REQ_PROCESS = 2,
 	DMA_REQ_DONE = 3,
-};
-
-struct ai_pack_param {
-	bool sgdg;
-	bool pack;
-	bool transpose;
-	bool pad;
-	enum aipack_element ele_size;
-	u32 pad_value;
-	u32 m_size;
-	u32 k_size;
-	u32 mr_size;
-	u32 kr_size;
-};
-
-struct req_addr_info {
-	void *req_list;
-	dma_addr_t req_addr;
-};
-
-struct req_node {
-	struct req_addr_info *info;
-	struct list_head list;
+	DMA_REQ_ERROR = 4,
 };
 
 struct aipack_param {
@@ -62,8 +45,8 @@ struct aipack_param {
 	size_t m_size;
 	size_t kr_size;
 	size_t mr_size;
-	bool pack;
-	bool transpose;
+	u8 pack;
+	u8 transpose;
 	unsigned int pad_value;
 	enum aipack_element ele_size;
 };
@@ -72,7 +55,7 @@ struct dma_transfer_param {
 	void *src;
 	void *dst;
 	pid_t pid;
-	bool is_sgdg;
+	u8 is_sgdg;
 	size_t size;
 	struct aipack_param ai_param;
 };
@@ -82,22 +65,11 @@ struct aidma_req {
 	enum dma_req_status status;
 } __attribute__((aligned(64)));
 
-struct axi_dmac_info {
-	struct ai_dmac *dma;
-	int work_id;
-	bool work;
-	void *req;
-};
-
 #define AXI_DMAC_NUM	8
 #define AIDMA_MAX_REQ	32
-extern struct axi_dmac_info aidma_info[AXI_DMAC_NUM];
-void start_transfer(void);
 
-int ai_dmac_pack_start(struct ai_dmac *c, struct ai_pack_param *param,
-		       dma_addr_t dma_dst, dma_addr_t dma_src);
-
-int ai_dmac_memcpy(struct ai_dmac *c, dma_addr_t dma_dst,
-		   dma_addr_t dma_src, size_t len);
-
-int ai_dmac_memcpy_by_2d(struct ai_dmac *c, dma_addr_t dma_dst, dma_addr_t dma_src, size_t len);
+int aidma_register(struct ai_dmac *dma);
+void aidma_kick(void);
+bool ai_dmac_collect(struct ai_dmac *dma, bool recover);
+int ai_dmac_start(struct ai_dmac *dma, const struct dma_transfer_param *p,
+		  dma_addr_t dst, dma_addr_t src);

@@ -766,6 +766,7 @@ config XILINX_ZYNQMP_DPDMA
 
 config SPACEMIT_HDMA
 	bool "spacemit hdma driver support"
+	depends on 64BIT
 	depends on DMA_ENGINE || SOC_SPACEMIT
 	help
 	  Enable spacemit hdma(high-speed dma) driver
